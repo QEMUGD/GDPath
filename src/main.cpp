@@ -134,13 +134,11 @@ namespace {
 
 	// Apply the input scheduled for tick g.stepsRun.
 	void simInject(PlayLayer* pl) {
-		if (g.mode == Mode::Search) {
-			if (g.pending >= 0) {
-				pl->handleButton(g.pending == 1, 1, true);
-				g.pending = -1;
-			}
+		if (g.pending >= 0) {
+			pl->handleButton(g.pending == 1, 1, true);
+			g.pending = -1;
 		}
-		else if (g.events) {
+		if ((g.mode != Mode::Search || g.replay) && g.events) {
 			auto const& ev = *g.events;
 			while (g.cursor < ev.size() && ev[g.cursor].frame <= g.stepsRun) {
 				pl->handleButton(ev[g.cursor].down, 1, true);
@@ -258,6 +256,11 @@ class Searcher : public CCNode {
 	bool m_verify = true;
 	bool m_autoPlay = false;
 	int m_maxTicks = INT_MAX / 2;
+	// checkpoint fallback
+	bool m_useCp = true;        // false -> replay-rewind (reset + re-simulate)
+	bool m_rewinding = false;
+	int m_rewindTarget = 0;
+	bool m_rewindHeld = false;
 	// state
 	int64_t m_levelId = 0;
 	float m_x0 = 0.f;
@@ -305,7 +308,7 @@ private:
 	}
 
 	void freeStack() {
-		for (auto& n : m_stack) n.cp->release();
+		for (auto& n : m_stack) if (n.cp) n.cp->release();
 		m_stack.clear();
 	}
 
@@ -319,6 +322,7 @@ private:
 		freeStack();
 		g.mode = Mode::Idle;
 		g.events = nullptr;
+		g.replay = false;
 		g.tps = 240;
 		auto pl = PlayLayer::get();
 		if (pl) pl->resetLevelFromStart();
@@ -452,22 +456,41 @@ private:
 		}
 		if (n < 5) log::warn("[pathfinder] input self-test skipped: a run ended after {} ticks", n);
 
-		// C: checkpoint restore is deterministic
-		int pre = std::max(20, m_tps / 12), post = std::max(30, m_tps / 8);
-		resetRun(pl);
-		for (int i = 0; i < pre; ++i) simStep(pl);
-		int f0 = g.stepsRun;
-		auto cp = simSave(pl);
-		for (int i = 0; i < post; ++i) simStep(pl);
-		float xa = P()->getPositionX(), ya = P()->getPositionY();
-		simRestore(pl, cp);
-		g.stepsRun = f0;
-		for (int i = 0; i < post; ++i) simStep(pl);
-		float xb = P()->getPositionX(), yb = P()->getPositionY();
-		cp->release();
-		if (std::abs(xa - xb) > 0.01f || std::abs(ya - yb) > 0.01f) {
-			err = fmt::format("Checkpoint restore isn't deterministic (dx={:.3f}, dy={:.3f}).", xb - xa, yb - ya);
-			return false;
+		// C: checkpoint restore is deterministic. If not, fall back to replay-rewind
+		// (reset + re-simulate), which only needs resets to be deterministic.
+		{
+			int pre = std::max(20, m_tps / 12), post = std::max(30, m_tps / 8);
+			resetRun(pl);
+			for (int i = 0; i < pre; ++i) simStep(pl);
+			int f0 = g.stepsRun;
+			float xSave = P()->getPositionX();
+			auto cp = simSave(pl);
+			for (int i = 0; i < post; ++i) simStep(pl);
+			float xa = P()->getPositionX(), ya = P()->getPositionY();
+			simRestore(pl, cp);
+			float xRest = P()->getPositionX();
+			g.stepsRun = f0;
+			for (int i = 0; i < post; ++i) simStep(pl);
+			float xb = P()->getPositionX(), yb = P()->getPositionY();
+			cp->release();
+			if (std::abs(xa - xb) > 0.01f || std::abs(ya - yb) > 0.01f) {
+				m_useCp = false;
+				log::warn("[pathfinder] checkpoint restore failed: x at save {:.3f}, x right after restore {:.3f}, "
+					"run1 end x {:.3f}, run2 end x {:.3f} -> using replay-rewind", xSave, xRest, xa, xb);
+				auto runAll = [&]() {
+					resetRun(pl);
+					for (int i = 0; i < pre + post; ++i) simStep(pl);
+					return std::pair<float, float>(P()->getPositionX(), P()->getPositionY());
+				};
+				auto r1 = runAll();
+				auto r2 = runAll();
+				if (std::abs(r1.first - r2.first) > 0.01f || std::abs(r1.second - r2.second) > 0.01f) {
+					err = fmt::format("Neither checkpoints nor level resets are deterministic "
+						"(checkpoint: restored x {:.3f} vs saved x {:.3f}; reset: x {:.3f} vs {:.3f}).",
+						xRest, xSave, r1.first, r2.first);
+					return false;
+				}
+			}
 		}
 		return true;
 	}
@@ -484,6 +507,8 @@ private:
 			std::string err;
 			if (!selfTest(pl, err)) return finish("Self-test failed: " + err, false);
 		}
+		if (!m_useCp)
+			Notification::create("Checkpoints unsupported: using slower replay-rewind", NotificationIcon::Warning, 4.f)->show();
 		m_events.clear();
 		resetRun(pl);
 		m_obst.build(pl, m_lookahead);
@@ -501,6 +526,19 @@ private:
 	// - Click limit: a press that would break the gap is never tried.
 	// - Fully-explored states go into a dead-state memo so they are never re-simulated.
 	void searchUnit(PlayLayer* pl) {
+		if (m_rewinding) { // replay-rewind: re-simulate up to the branch point, then apply the toggle
+			if (g.died || g.completed) {
+				return finish("Replay-rewind diverged: the level didn't replay the same way twice.", false);
+			}
+			if (g.stepsRun >= m_rewindTarget) {
+				m_rewinding = false;
+				g.replay = false;
+				m_held = m_rewindHeld;
+				m_events.push_back({g.stepsRun, m_held});
+				g.pending = m_held ? 1 : 0;
+			}
+			return simStep(pl);
+		}
 		if (g.completed) return m_verify ? beginVerify(pl) : save();
 		if (g.died) return backtrack(pl);
 
@@ -513,9 +551,9 @@ private:
 			uint64_t key = stateKey(pl, f, m_held);
 			if (m_dead.count(key)) return backtrack(pl);
 
-			m_stack.push_back({simSave(pl), f, m_held, 1, key, m_events.size()});
+			m_stack.push_back({m_useCp ? simSave(pl) : nullptr, f, m_held, 1, key, m_events.size()});
 			m_maxDepth = std::max(m_maxDepth, m_stack.size());
-			if (m_stack.size() > m_maxCp) { // memory cap: drop the oldest alternative
+			if (m_useCp && m_stack.size() > m_maxCp) { // memory cap: drop the oldest alternative
 				m_stack.front().cp->release();
 				m_stack.erase(m_stack.begin());
 			}
@@ -530,24 +568,33 @@ private:
 			Node& n = m_stack.back();
 			if (n.tried >= 2) { // both actions failed -> this state is dead
 				m_dead.insert(n.key);
-				n.cp->release();
+				if (n.cp) n.cp->release();
 				m_stack.pop_back();
 				continue;
 			}
 			n.tried = 2;
 			m_events.resize(n.evCount);
 			if (!toggleAllowed(n.frame, n.held)) continue; // click limit forbids the toggle
-			simRestore(pl, n.cp);
-			g.stepsRun = n.frame;
-			m_held = !n.held;                       // action 2: toggle input
-			m_events.push_back({n.frame, m_held});
-			g.pending = m_held ? 1 : 0;
-			simStep(pl);
+			if (m_useCp) {
+				simRestore(pl, n.cp);
+				g.stepsRun = n.frame;
+				m_held = !n.held;                       // action 2: toggle input
+				m_events.push_back({n.frame, m_held});
+				g.pending = m_held ? 1 : 0;
+				simStep(pl);
+			}
+			else { // replay-rewind: reset and re-simulate up to the branch point
+				resetRun(pl);
+				g.replay = true;
+				m_rewinding = true;
+				m_rewindTarget = n.frame;
+				m_rewindHeld = !n.held;
+			}
 			return;
 		}
 		finish(fmt::format("Search exhausted. Furthest: {:.1f}%, max depth {}, {} dead states, {} backtracks, {:.3f} units/tick @ {} TPS.{}",
 			m_bestPct, m_maxDepth, m_dead.size(), m_backtracks, m_dxSample, m_tps,
-			m_minGap > 0 ? " (click limit on - try raising it)" : ""), false);
+			std::string(m_minGap > 0 ? " (click limit on - try raising it)" : "") + (m_useCp ? "" : " [replay-rewind mode]")), false);
 	}
 
 	// ---------------------------------------------- phase 3: verify + save
