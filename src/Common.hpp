@@ -48,6 +48,24 @@ struct Macro {
 
 // ------------------------------------------------------------- shared state
 enum class Mode { Idle, Search, Verify, Play };
+enum class Request { None, Search, Play }; // set by the level-page GUI, consumed when the PlayLayer is ready
+
+// User options (edited in the ImGui window, persisted in the mod's save data).
+struct Options {
+	int tps = 240;                  // 1..31010
+	bool limitClicks = false;       // off by default
+	int maxCps = 16;                // 1..16 (only used when limitClicks)
+	float lookahead = 220.f;        // units before an obstacle where branching starts
+	int decisionStep = 1;           // ticks between possible input changes
+	bool scaleStepWithTps = true;   // keep the same time granularity at high TPS
+	int timeLimit = 600;            // seconds
+	int maxCheckpoints = 2500;
+	int budgetMs = 10;              // search time per rendered frame
+	bool verify = true;             // replay-verify before saving
+	bool autoPlay = false;          // play the path after it is saved
+	bool operator==(Options const&) const = default;
+};
+inline Options opt;
 
 struct Shared {
 	Mode mode = Mode::Idle;
@@ -57,6 +75,8 @@ struct Shared {
 	int pending = -1;                 // search: -1 none, 0 release, 1 press (applied at next physics step)
 	int stepsRun = 0;                 // physics steps since level reset (counted in processCommands)
 	size_t cursor = 0;                // verify/play: next event to apply
+	int tps = 240;                    // ticks per second currently in effect
+	Request request = Request::None; // pending request from the level-page GUI
 	std::vector<PathEvent> const* events = nullptr;
 };
 

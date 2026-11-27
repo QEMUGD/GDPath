@@ -5,49 +5,10 @@
 	},
 	"id": "yourname.gd-pathfinder",
 	"name": "GD Pathfinder",
-	"version": "v0.3.0",
+	"version": "v0.4.0",
 	"developer": "yourname",
-	"description": "Scans obstacles, searches for a frame-perfect path, verifies it by replaying, then saves <level id>.gdpath.",
-	"tags": ["utility"],
-	"settings": {
-		"lookahead": {
-			"type": "float",
-			"name": "Obstacle lookahead (units)",
-			"description": "How far before an obstacle the search starts branching on inputs.",
-			"default": 220.0,
-			"min": 60.0,
-			"max": 800.0
-		},
-		"decision-step": {
-			"type": "int",
-			"name": "Decision step (frames)",
-			"description": "1 = may toggle input on any frame (most accurate). Higher = faster, less flexible.",
-			"default": 1,
-			"min": 1,
-			"max": 8
-		},
-		"max-checkpoints": {
-			"type": "int",
-			"name": "Max stored checkpoints",
-			"description": "Memory cap for the backtracking stack.",
-			"default": 2500,
-			"min": 100,
-			"max": 20000
-		},
-		"time-limit": {
-			"type": "int",
-			"name": "Search time limit (s)",
-			"default": 600,
-			"min": 10,
-			"max": 7200
-		},
-		"budget-ms": {
-			"type": "int",
-			"name": "Search budget per rendered frame (ms)",
-			"description": "Higher = faster search but choppier screen.",
-			"default": 10,
-			"min": 1,
-			"max": 16
-		}
-	}
+	"description": "ImGui pathfinder on the level page. Scans obstacles, searches for a path, verifies it, saves <level id>.gdpath.",
+	"tags": [
+		"utility"
+	]
 }
