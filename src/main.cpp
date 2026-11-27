@@ -50,24 +50,25 @@ class $modify(GDPPlayLayer, PlayLayer) {
 // One input-injection point shared by search, verify and playback, so all three
 // see the exact same timing.
 class $modify(GDPBaseLayer, GJBaseGameLayer) {
-	void processCommands(float dt) {
-		if (g.mode != Mode::Idle && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
+	void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+		// Count/inject only on full ticks so one physics step == one stepsRun.
+		if (!isHalfTick && g.mode != Mode::Idle && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
 			if (g.mode == Mode::Search) {
 				if (g.pending >= 0) {
-					this->queueButton(1, g.pending == 1, false);
+					this->queueButton(1, g.pending == 1, false, 0.0);
 					g.pending = -1;
 				}
 			}
 			else if (g.events) {
 				auto const& ev = *g.events;
 				while (g.cursor < ev.size() && ev[g.cursor].frame <= g.stepsRun) {
-					this->queueButton(1, ev[g.cursor].down, false);
+					this->queueButton(1, ev[g.cursor].down, false, 0.0);
 					++g.cursor;
 				}
 			}
 			++g.stepsRun;
 		}
-		GJBaseGameLayer::processCommands(dt);
+		GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
 	}
 };
 
@@ -122,7 +123,7 @@ class Searcher : public CCNode {
 	ObstacleMap m_obst;
 	std::vector<Node> m_stack;
 	std::unordered_set<uint64_t> m_dead;
-	std::vector<Event> m_events;
+	std::vector<PathEvent> m_events;
 	bool m_held = false;
 	float m_dt = 1.f / 240.f;
 	float m_lookahead = 220.f;
