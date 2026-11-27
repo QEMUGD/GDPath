@@ -76,6 +76,7 @@ struct Shared {
 	int stepsRun = 0;                 // physics steps since level reset (counted in processCommands)
 	size_t cursor = 0;                // verify/play: next event to apply
 	int tps = 240;                    // ticks per second currently in effect
+	bool replay = false;              // search: re-inject recorded events (replay-rewind)
 	Request request = Request::None; // pending request from the level-page GUI
 	std::vector<PathEvent> const* events = nullptr;
 };
