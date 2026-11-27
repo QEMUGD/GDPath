@@ -55,14 +55,14 @@ class $modify(GDPBaseLayer, GJBaseGameLayer) {
 		if (!isHalfTick && g.mode != Mode::Idle && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
 			if (g.mode == Mode::Search) {
 				if (g.pending >= 0) {
-					this->queueButton(1, g.pending == 1, false, 0.0);
+					this->handleButton(g.pending == 1, 1, true);
 					g.pending = -1;
 				}
 			}
 			else if (g.events) {
 				auto const& ev = *g.events;
 				while (g.cursor < ev.size() && ev[g.cursor].frame <= g.stepsRun) {
-					this->queueButton(1, ev[g.cursor].down, false, 0.0);
+					this->handleButton(ev[g.cursor].down, 1, true);
 					++g.cursor;
 				}
 			}
@@ -134,6 +134,8 @@ class Searcher : public CCNode {
 	int64_t m_levelId = 0;
 	float m_x0 = 0.f;
 	size_t m_backtracks = 0;
+	size_t m_maxDepth = 0;
+	float m_bestPct = 0.f;
 	CCLabelBMFont* m_label = nullptr;
 	Clock::time_point m_t0 = Clock::now();
 
@@ -238,12 +240,69 @@ private:
 			pl->getCurrentPercent(), m_stack.size(), m_backtracks, secs).c_str());
 	}
 
+
+	// ------------------------------------------------------------- self tests
+	// Verifies the three assumptions the search depends on, so a failure says
+	// WHAT is wrong instead of just "no path found".
+	bool selfTest(PlayLayer* pl, std::string& err) {
+		auto P = [&]() { return pl->m_player1; };
+
+		// A: stepping advances the sim and the step counter
+		resetRun(pl);
+		float x0 = P()->getPositionX();
+		for (int i = 0; i < 10; ++i) simStep(pl, m_dt);
+		if (g.stepsRun < 8) {
+			err = fmt::format("step counter stuck at {} (processCommands never fires as a full tick)", g.stepsRun);
+			return false;
+		}
+		if (P()->getPositionX() <= x0) { err = "player doesn't move while stepping"; return false; }
+
+		// B: injected input actually changes the player
+		auto yAfter = [&](bool press) {
+			resetRun(pl);
+			if (press) g.pending = 1;
+			for (int i = 0; i < 25; ++i) simStep(pl, m_dt);
+			return P()->getPositionY();
+		};
+		float yIdle = yAfter(false);
+		bool diedIdle = g.died;
+		float yPress = yAfter(true);
+		if (diedIdle || g.died) { err = "player died within 25 frames of the start"; return false; }
+		if (std::abs(yIdle - yPress) < 0.01f) {
+			err = fmt::format("injected input has no effect (y {:.2f} vs {:.2f})", yIdle, yPress);
+			return false;
+		}
+
+		// C: checkpoint restore is deterministic
+		resetRun(pl);
+		for (int i = 0; i < 20; ++i) simStep(pl, m_dt);
+		int f0 = g.stepsRun;
+		auto cp = simSave(pl);
+		for (int i = 0; i < 30; ++i) simStep(pl, m_dt);
+		float xa = P()->getPositionX(), ya = P()->getPositionY();
+		simRestore(pl, cp);
+		g.stepsRun = f0;
+		for (int i = 0; i < 30; ++i) simStep(pl, m_dt);
+		float xb = P()->getPositionX(), yb = P()->getPositionY();
+		cp->release();
+		if (std::abs(xa - xb) > 0.01f || std::abs(ya - yb) > 0.01f) {
+			err = fmt::format("checkpoint restore isn't deterministic (dx={:.3f}, dy={:.3f})", xb - xa, yb - ya);
+			return false;
+		}
+		return true;
+	}
+
 	// ---------------------------------------------------- phase 1: obstacles
 	void initRun(PlayLayer* pl) {
 		if (pl->m_level->isPlatformer())
 			return finish("Pathfinder: platformer levels aren't supported", false);
 		g.mode = Mode::Search;
 		m_levelId = (int64_t)pl->m_level->m_levelID.value();
+		m_events.clear();
+		{
+			std::string err;
+			if (!selfTest(pl, err)) return finish("Pathfinder self-test failed: " + err, false);
+		}
 		m_events.clear();
 		resetRun(pl);
 		m_obst.build(pl, m_lookahead);
@@ -272,6 +331,7 @@ private:
 			if (m_dead.count(key)) return backtrack(pl);
 
 			m_stack.push_back({simSave(pl), f, m_held, 1, key, m_events.size()});
+			m_maxDepth = std::max(m_maxDepth, m_stack.size());
 			if (m_stack.size() > m_maxCp) { // memory cap: drop the oldest alternative
 				m_stack.front().cp->release();
 				m_stack.erase(m_stack.begin());
@@ -282,6 +342,7 @@ private:
 
 	void backtrack(PlayLayer* pl) {
 		++m_backtracks;
+		m_bestPct = std::max(m_bestPct, pl->getCurrentPercent());
 		while (!m_stack.empty()) {
 			Node& n = m_stack.back();
 			if (n.tried >= 2) { // both actions failed -> this state is dead
@@ -300,7 +361,8 @@ private:
 			simStep(pl, m_dt);
 			return;
 		}
-		finish("Pathfinder: search space exhausted, no path exists with these settings", false);
+		finish(fmt::format("Pathfinder: search exhausted (furthest {:.1f}%, max depth {}, {} dead states, {} backtracks)",
+			m_bestPct, m_maxDepth, m_dead.size(), m_backtracks), false);
 	}
 
 	// ---------------------------------------------- phase 3: verify + save
