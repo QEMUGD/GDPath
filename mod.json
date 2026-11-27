@@ -6,7 +6,7 @@
 	"id": "yourname.gd-pathfinder",
 	"name": "GD Pathfinder",
 	"version": "v0.1.0",
-	"developer": "yourname",
+	"developer": "QEMUGD",
 	"description": "Scans obstacles, searches for a frame-perfect path, verifies it by replaying, then saves <level id>.gdpath.",
 	"tags": ["utility"],
 	"settings": {
