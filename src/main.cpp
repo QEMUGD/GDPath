@@ -1,6 +1,5 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
-#include <Geode/modify/GJBaseGameLayer.hpp>
 #include <Geode/modify/PauseLayer.hpp>
 #include <unordered_set>
 #include <chrono>
@@ -14,20 +13,27 @@ using Clock = std::chrono::steady_clock;
 
 static Macro s_macro; // macro currently being played back
 
+// One "tick" = one call of PlayLayer::update with this dt. We own the clock:
+// the game's own scheduler is blocked from advancing the level while a mode is
+// active, and ticks are counted by us (g.stepsRun), not by a game hook. The
+// tiny +0.01% keeps the game's internal accumulator from rounding down to 0 steps.
+constexpr float kStepDt = 1.0001f / 240.f;
+
 // =============================================================================
 //  Hooks
 // =============================================================================
 
 class $modify(GDPPlayLayer, PlayLayer) {
 	void update(float dt) {
-		// While searching/verifying, only our own stepper may advance the game.
-		if ((g.mode == Mode::Search || g.mode == Mode::Verify) && !g.stepping) return;
+		// While a mode is active, only our driver may advance the level.
+		if (g.mode != Mode::Idle && !g.stepping) return;
 		PlayLayer::update(dt);
 	}
 
 	void destroyPlayer(PlayerObject* p, GameObject* o) {
 		if (g.mode == Mode::Search || g.mode == Mode::Verify) { g.died = true; return; } // no death FX, no reset
 		PlayLayer::destroyPlayer(p, o);
+		if (g.mode == Mode::Play) g.mode = Mode::Idle; // playback ended (died)
 	}
 
 	void levelComplete() {
@@ -36,44 +42,14 @@ class $modify(GDPPlayLayer, PlayLayer) {
 		PlayLayer::levelComplete();
 	}
 
-	void resetLevel() {
-		PlayLayer::resetLevel();
-		if (g.mode == Mode::Play) { g.stepsRun = 0; g.cursor = 0; }
-	}
-
 	void onQuit() {
 		g.mode = Mode::Idle;
 		PlayLayer::onQuit();
 	}
 };
 
-// One input-injection point shared by search, verify and playback, so all three
-// see the exact same timing.
-class $modify(GDPBaseLayer, GJBaseGameLayer) {
-	void processCommands(float dt, bool isHalfTick, bool isLastTick) {
-		// Count/inject only on full ticks so one physics step == one stepsRun.
-		if (!isHalfTick && g.mode != Mode::Idle && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this) {
-			if (g.mode == Mode::Search) {
-				if (g.pending >= 0) {
-					this->handleButton(g.pending == 1, 1, true);
-					g.pending = -1;
-				}
-			}
-			else if (g.events) {
-				auto const& ev = *g.events;
-				while (g.cursor < ev.size() && ev[g.cursor].frame <= g.stepsRun) {
-					this->handleButton(ev[g.cursor].down, 1, true);
-					++g.cursor;
-				}
-			}
-			++g.stepsRun;
-		}
-		GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
-	}
-};
-
 // =============================================================================
-//  Searcher: obstacle scan -> backtracking search -> replay verification -> save
+//  Simulation adapter (all game-binding calls live here)
 // =============================================================================
 
 namespace {
@@ -84,28 +60,87 @@ namespace {
 	}
 	uint64_t q(double v) { return (uint64_t)(int64_t)std::llround(v * 1000.0); }
 
-	// ---- game-binding adapter: if a binding differs in your Geode build, fix it HERE ----
 	CheckpointObject* simSave(PlayLayer* pl) {
 		auto cp = pl->createCheckpoint();
 		cp->retain();
 		if (pl->m_checkpointArray) pl->m_checkpointArray->removeAllObjects(); // we own our checkpoints
 		return cp;
 	}
+
 	void simRestore(PlayLayer* pl, CheckpointObject* cp) {
 		pl->loadFromCheckpoint(cp);
 		g.died = false;
 		g.completed = false;
 		g.pending = -1;
 	}
-	// Advance exactly one physics step (counted in processCommands).
-	// For more speed you can try pl->GJBaseGameLayer::update(dt) here instead.
-	void simStep(PlayLayer* pl, float dt) {
+
+	// Apply the input scheduled for tick g.stepsRun.
+	void simInject(PlayLayer* pl) {
+		if (g.mode == Mode::Search) {
+			if (g.pending >= 0) {
+				pl->handleButton(g.pending == 1, 1, true);
+				g.pending = -1;
+			}
+		}
+		else if (g.events) {
+			auto const& ev = *g.events;
+			while (g.cursor < ev.size() && ev[g.cursor].frame <= g.stepsRun) {
+				pl->handleButton(ev[g.cursor].down, 1, true);
+				++g.cursor;
+			}
+		}
+	}
+
+	// Advance exactly one tick (inject input, update, count).
+	void simStep(PlayLayer* pl) {
+		simInject(pl);
 		g.stepping = true;
-		int before = g.stepsRun;
-		for (int i = 0; i < 4 && g.stepsRun == before; ++i) pl->update(dt);
+		pl->update(kStepDt);
 		g.stepping = false;
+		++g.stepsRun;
 	}
 }
+
+// =============================================================================
+//  Replayer: real-time playback of a .gdpath through the same tick driver
+// =============================================================================
+
+class Replayer : public CCNode {
+	double m_acc = 0.0;
+public:
+	static void start() {
+		auto r = new Replayer();
+		if (r && r->init()) {
+			r->autorelease();
+			CCScene::get()->addChild(r, 9999);
+			r->scheduleUpdate();
+		}
+		else CC_SAFE_DELETE(r);
+	}
+
+	void update(float realDt) override {
+		auto pl = PlayLayer::get();
+		if (g.mode != Mode::Play || !pl) {
+			if (g.mode == Mode::Play) g.mode = Mode::Idle;
+			this->retain();
+			this->unscheduleUpdate();
+			this->removeFromParentAndCleanup(true);
+			this->autorelease();
+			return;
+		}
+		m_acc += std::min(realDt, 0.1f) * 240.0;
+		int n = 0;
+		while (m_acc >= 1.0 && n < 24 && g.mode == Mode::Play) {
+			m_acc -= 1.0;
+			++n;
+			simStep(pl);
+		}
+	}
+};
+
+// =============================================================================
+//  Searcher: self-test -> obstacle scan -> backtracking search -> verify -> save
+// =============================================================================
 
 class Searcher : public CCNode {
 	enum class Phase { Init, Search, Verify };
@@ -125,7 +160,6 @@ class Searcher : public CCNode {
 	std::unordered_set<uint64_t> m_dead;
 	std::vector<PathEvent> m_events;
 	bool m_held = false;
-	float m_dt = 1.f / 240.f;
 	float m_lookahead = 220.f;
 	int m_step = 1;
 	size_t m_maxCp = 2500;
@@ -133,6 +167,7 @@ class Searcher : public CCNode {
 	int m_budget = 10;
 	int64_t m_levelId = 0;
 	float m_x0 = 0.f;
+	float m_dxPerTick = 0.f;
 	size_t m_backtracks = 0;
 	size_t m_maxDepth = 0;
 	float m_bestPct = 0.f;
@@ -176,11 +211,13 @@ private:
 		m_stack.clear();
 	}
 
+	// Success -> short toast. Failure -> wrapping popup (long text fits) + log.
 	void finish(std::string const& msg, bool ok) {
 		if (!m_running) return;
 		m_running = false;
 		log::info("[pathfinder] {}", msg);
-		Notification::create(msg, ok ? NotificationIcon::Success : NotificationIcon::Error, 4.f)->show();
+		if (ok) Notification::create(msg, NotificationIcon::Success, 4.f)->show();
+		else FLAlertLayer::create("Pathfinder", msg, "OK")->show();
 		freeStack();
 		g.mode = Mode::Idle;
 		g.events = nullptr;
@@ -219,9 +256,9 @@ private:
 	void update(float) override {
 		if (!m_running) return;
 		auto pl = PlayLayer::get();
-		if (!pl || !pl->m_player1) return finish("Pathfinder: level closed", false);
+		if (!pl || !pl->m_player1) return finish("Level was closed.", false);
 		if (std::chrono::duration<double>(Clock::now() - m_t0).count() > m_limit)
-			return finish("Pathfinder: time limit reached, no path found", false);
+			return finish("Time limit reached, no path found.", false);
 
 		if (m_phase == Phase::Init) return initRun(pl);
 
@@ -240,53 +277,62 @@ private:
 			pl->getCurrentPercent(), m_stack.size(), m_backtracks, secs).c_str());
 	}
 
-
 	// ------------------------------------------------------------- self tests
-	// Verifies the three assumptions the search depends on, so a failure says
-	// WHAT is wrong instead of just "no path found".
+	// Checks the assumptions the search depends on, so a failure says WHAT is wrong.
 	bool selfTest(PlayLayer* pl, std::string& err) {
 		auto P = [&]() { return pl->m_player1; };
 
-		// A: stepping advances the sim and the step counter
+		// A: ticking moves the player
 		resetRun(pl);
 		float x0 = P()->getPositionX();
-		for (int i = 0; i < 10; ++i) simStep(pl, m_dt);
-		if (g.stepsRun < 8) {
-			err = fmt::format("step counter stuck at {} (processCommands never fires as a full tick)", g.stepsRun);
+		for (int i = 0; i < 10; ++i) simStep(pl);
+		float dx = P()->getPositionX() - x0;
+		m_dxPerTick = dx / 10.f;
+		if (dx <= 0.f) {
+			err = fmt::format("The player doesn't move when ticking the game (dx={:.3f}).", dx);
 			return false;
 		}
-		if (P()->getPositionX() <= x0) { err = "player doesn't move while stepping"; return false; }
 
-		// B: injected input actually changes the player
-		auto yAfter = [&](bool press) {
+		// B: injected input actually changes the player.
+		// Compare the y-trajectory with/without a press tick by tick. Dying is fine
+		// (an idle wave, for example, dies fast) - we only need them to diverge
+		// before either run ends.
+		auto trajectory = [&](bool press) {
+			std::vector<float> ys;
 			resetRun(pl);
 			if (press) g.pending = 1;
-			for (int i = 0; i < 25; ++i) simStep(pl, m_dt);
-			return P()->getPositionY();
+			for (int i = 0; i < 25 && !g.died && !g.completed; ++i) {
+				simStep(pl);
+				ys.push_back(P()->getPositionY());
+			}
+			return ys;
 		};
-		float yIdle = yAfter(false);
-		bool diedIdle = g.died;
-		float yPress = yAfter(true);
-		if (diedIdle || g.died) { err = "player died within 25 frames of the start"; return false; }
-		if (std::abs(yIdle - yPress) < 0.01f) {
-			err = fmt::format("injected input has no effect (y {:.2f} vs {:.2f})", yIdle, yPress);
+		auto idle = trajectory(false);
+		auto pressed = trajectory(true);
+		size_t n = std::min(idle.size(), pressed.size());
+		bool diverged = false;
+		for (size_t i = 0; i < n; ++i)
+			if (std::abs(idle[i] - pressed[i]) > 0.01f) { diverged = true; break; }
+		if (n >= 5 && !diverged) {
+			err = fmt::format("Injected input has no effect over {} ticks (y stays {:.2f}).", n, idle.back());
 			return false;
 		}
+		if (n < 5) log::warn("[pathfinder] input self-test skipped: a run ended after {} ticks", n);
 
 		// C: checkpoint restore is deterministic
 		resetRun(pl);
-		for (int i = 0; i < 20; ++i) simStep(pl, m_dt);
+		for (int i = 0; i < 20; ++i) simStep(pl);
 		int f0 = g.stepsRun;
 		auto cp = simSave(pl);
-		for (int i = 0; i < 30; ++i) simStep(pl, m_dt);
+		for (int i = 0; i < 30; ++i) simStep(pl);
 		float xa = P()->getPositionX(), ya = P()->getPositionY();
 		simRestore(pl, cp);
 		g.stepsRun = f0;
-		for (int i = 0; i < 30; ++i) simStep(pl, m_dt);
+		for (int i = 0; i < 30; ++i) simStep(pl);
 		float xb = P()->getPositionX(), yb = P()->getPositionY();
 		cp->release();
 		if (std::abs(xa - xb) > 0.01f || std::abs(ya - yb) > 0.01f) {
-			err = fmt::format("checkpoint restore isn't deterministic (dx={:.3f}, dy={:.3f})", xb - xa, yb - ya);
+			err = fmt::format("Checkpoint restore isn't deterministic (dx={:.3f}, dy={:.3f}).", xb - xa, yb - ya);
 			return false;
 		}
 		return true;
@@ -295,20 +341,20 @@ private:
 	// ---------------------------------------------------- phase 1: obstacles
 	void initRun(PlayLayer* pl) {
 		if (pl->m_level->isPlatformer())
-			return finish("Pathfinder: platformer levels aren't supported", false);
+			return finish("Platformer levels aren't supported.", false);
 		g.mode = Mode::Search;
 		m_levelId = (int64_t)pl->m_level->m_levelID.value();
 		m_events.clear();
 		{
 			std::string err;
-			if (!selfTest(pl, err)) return finish("Pathfinder self-test failed: " + err, false);
+			if (!selfTest(pl, err)) return finish("Self-test failed: " + err, false);
 		}
 		m_events.clear();
 		resetRun(pl);
 		m_obst.build(pl, m_lookahead);
 		m_x0 = pl->m_player1->getPositionX();
-		log::info("[pathfinder] scanned: {} hazards, {} solids, {} specials -> {} decision zones",
-			m_obst.stats.hazards, m_obst.stats.solids, m_obst.stats.special, m_obst.stats.zones);
+		log::info("[pathfinder] self-test ok ({:.3f} units/tick); scanned {} hazards, {} solids, {} specials -> {} decision zones",
+			m_dxPerTick, m_obst.stats.hazards, m_obst.stats.solids, m_obst.stats.special, m_obst.stats.zones);
 		m_phase = Phase::Search;
 	}
 
@@ -322,9 +368,9 @@ private:
 		if (g.died) return backtrack(pl);
 
 		int f = g.stepsRun;
-		if (f > kMaxFrames) return finish("Pathfinder: frame limit hit, no path found", false);
+		if (f > kMaxFrames) return finish("Frame limit hit, no path found.", false);
 		if (f == 90 && pl->m_player1->getPositionX() == m_x0)
-			return finish("Pathfinder: player isn't moving after reset (see simStep/resetRun)", false);
+			return finish("The player isn't moving after a reset.", false);
 
 		if (f % m_step == 0 && m_obst.needsDecision(pl->m_player1->getPositionX())) {
 			uint64_t key = stateKey(pl, f, m_held);
@@ -337,7 +383,7 @@ private:
 				m_stack.erase(m_stack.begin());
 			}
 		}
-		simStep(pl, m_dt);
+		simStep(pl);
 	}
 
 	void backtrack(PlayLayer* pl) {
@@ -358,16 +404,16 @@ private:
 			m_held = !n.held;                       // action 2: toggle input
 			m_events.push_back({n.frame, m_held});
 			g.pending = m_held ? 1 : 0;
-			simStep(pl, m_dt);
+			simStep(pl);
 			return;
 		}
-		finish(fmt::format("Pathfinder: search exhausted (furthest {:.1f}%, max depth {}, {} dead states, {} backtracks)",
-			m_bestPct, m_maxDepth, m_dead.size(), m_backtracks), false);
+		finish(fmt::format("Search exhausted. Furthest: {:.1f}%, max depth {}, {} dead states, {} backtracks, {:.3f} units/tick.",
+			m_bestPct, m_maxDepth, m_dead.size(), m_backtracks, m_dxPerTick), false);
 	}
 
 	// ---------------------------------------------- phase 3: verify + save
 	// The search is only trusted if a clean replay from level start, using the
-	// same input path as real playback, actually completes the level.
+	// same tick driver as real playback, actually completes the level.
 	void beginVerify(PlayLayer* pl) {
 		freeStack();
 		g.mode = Mode::Verify;
@@ -377,9 +423,9 @@ private:
 
 	void verifyUnit(PlayLayer* pl) {
 		if (g.completed) return save();
-		if (g.died) return finish("Pathfinder: verification failed (replay diverged), nothing saved", false);
-		if (g.stepsRun > kMaxFrames) return finish("Pathfinder: verification timed out, nothing saved", false);
-		simStep(pl, m_dt);
+		if (g.died) return finish("Verification failed: the replay diverged from the search. Nothing saved.", false);
+		if (g.stepsRun > kMaxFrames) return finish("Verification timed out. Nothing saved.", false);
+		simStep(pl);
 	}
 
 	void save() {
@@ -393,8 +439,8 @@ private:
 				PlayLayer::get()->m_level->m_levelName));
 		auto path = Mod::get()->getSaveDir() / name;
 		auto res = utils::file::writeString(path, m.serialize());
-		if (res.isErr()) return finish(fmt::format("Pathfinder: couldn't write {}", name), false);
-		finish(fmt::format("Path verified 100% - saved {} ({} inputs)", name, m.events.size()), true);
+		if (res.isErr()) return finish(fmt::format("Couldn't write {}", name), false);
+		finish(fmt::format("Verified! Saved {} ({} inputs)", name, m.events.size()), true);
 	}
 };
 
@@ -404,6 +450,7 @@ private:
 
 class $modify(GDPPause, PauseLayer) {
 	void customSetup() {
+		if (g.mode == Mode::Play) g.mode = Mode::Idle; // pausing cancels playback
 		PauseLayer::customSetup();
 		auto menu = CCMenu::create();
 		auto a = CCMenuItemSpriteExtra::create(ButtonSprite::create("Find Path"), this,
@@ -441,10 +488,13 @@ class $modify(GDPPause, PauseLayer) {
 		}
 		s_macro = *m;
 		this->onResume(nullptr);
-		g.mode = Mode::Play;
+		pl->resetLevelFromStart();
 		g.events = &s_macro.events;
 		g.stepsRun = 0;
 		g.cursor = 0;
-		pl->resetLevelFromStart();
+		g.pending = -1;
+		g.stepping = false;
+		g.mode = Mode::Play;
+		Replayer::start();
 	}
 };
